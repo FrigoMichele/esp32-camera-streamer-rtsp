@@ -1,31 +1,61 @@
-# ESP32-P4 MIPI CSI-2 capture and H.264 encoding
+# ESP32-P4 Camera RTSP Example
 
-Use ESP-IDF **v5.5.2**, target `esp32p4`, with PSRAM enabled. `main/main.c` uses the `test/rtsp-streamer` wiring for a Raspberry Pi Camera Rev 1.3 (OV5647): SDA GPIO 7, SCL GPIO 8, and CSI PHY LDO channel 3 at 2.5 V. Verify your board and ribbon adapter match before connecting the camera.
+A minimal ESP-IDF example that captures video from a MIPI CSI camera, encodes it in hardware as H.264, and streams it over Ethernet with RTSP. The stream is 1920 × 1080 at 25 fps, with no audio.
 
-`MIPI CSI → ISP → camera ready queue → encoder task → H.264 output queue → app_main → RTSP`
+`MIPI CSI camera → ISP → H.264 encoder → RTSP`
 
-The encoder task in `main/main.c` selects the OV5647's built-in Full HD mode (1920×1080 RAW10 at a nominal 30 fps), starts CSI and the ISP, opens the hardware encoder, then enables streaming. CSI callbacks hand off descriptors for three PSRAM DMA buffers. `main/h264_encoder.c` passes the original DMA pointer to the blocking hardware encode call; there is no raw copy, conversion, or encoding in an ISR. The task returns the input buffer to CSI only after completion (on codec error it closes the encoder before returning buffers and stopping).
+## What you need
 
-Two separate 64-byte-aligned PSRAM slots hold encoded output. Each has 3,133,440 bytes of capacity; only `h264_frame_t.size` bytes contain the encoded frame. The camera buffers (including the CSI discard buffer) and encoder slots alone use about 17.9 MiB of PSRAM, before RTSP or other allocations. Use a board with 32 MiB of PSRAM for this configuration. `app_main()` logs frame timing and offers each encoded frame to RTSP without waiting. If RTSP does not accept the frame, main releases it immediately. If no encoder output slot is free, the encoder waits **before** acquiring another camera buffer. CSI continues capturing and uses its private discard buffer when the camera pool is exhausted.
+- ESP32-P4 Function EV Board with 32 MB PSRAM
+- Raspberry Pi Camera Rev 1.3 (OV5647) and a compatible ribbon adapter
+- ESP-IDF v5.5.2
+- Ethernet and a computer with `ffplay`
 
-## Viewing the RTSP stream
+The example uses GPIO 7 for camera SDA, GPIO 8 for SCL, and CSI PHY LDO channel 3 at 2.5 V. Check your board and adapter before connecting the camera.
 
-Set the static IPv4 address, subnet mask, and gateway in `idf.py menuconfig` → **RTSP Ethernet settings**. DHCP is disabled. The defaults are `192.168.1.123`, `255.255.255.0`, and `0.0.0.0` (no gateway). Choose an unused address on your LAN, or connect directly and set your computer to a different address on the same subnet.
-
-Connect the Function EV Board's onboard RJ45 port. Once the link is up, the `rtsp_connection` task logs the static IP and starts a video-only server using `espressif/esp_media_protocols` 1.0.3. Use the URL printed in the serial log, for example:
+## Build and run
 
 ```sh
-ffplay -rtsp_transport udp rtsp://192.168.1.123:8554/live
+idf.py set-target esp32p4
+idf.py menuconfig
+idf.py build
+idf.py flash monitor
 ```
 
-**RTSP Ethernet settings → Recommended RTP transport** defaults to UDP and controls the `ffplay` command printed at startup. The server does not force the transport; the client selects it in RTSP `SETUP`.
+In `menuconfig`, use **RTSP Ethernet settings** to set an   IP and subnet mask for your LAN.
 
-The server is unauthenticated; use it only on a trusted LAN. The RTSP handoff holds at most one queued encoded frame and never waits in the library callback. New sessions and interrupted streams resume at an IDR. RTSP copies encoded bytes into the library's staging buffer; raw camera frames remain zero-copy.
+Connect the board to Ethernet. On a computer on the same subnet, open the URL printed in the serial monitor. With the default IP:
 
-## Why this zero-copy input is compatible
+```sh
+ffplay -rtsp_transport udp rtsp://<esp-ip>:8554/live
+```
+## Code architecture
 
-- IDF v5.5.2 `hal/isp_types.h` and the P4 `hal/isp_ll.h` select ISP output type 3 for `ISP_COLOR_YUV420`. The [ESP32-P4 TRM](https://www.espressif.com/sites/default/files/documentation/esp32-p4_technical_reference_manual_en.pdf), table **ISP Output Pixel Layout Format**, gives the byte order: `U Y Y` groups on odd rows, `V Y Y` on even rows. `hal/mipi_csi_hal.c` passes `byte_swap_en` to the bridge; this app leaves it disabled. The CSI driver (`esp_cam_ctlr_csi.c`) sizes the transfer from the output bit depth and invalidates the completed DMA buffer before the callback.
-- `espressif/esp_h264` **1.4.1** `interface/include/esp_h264_types.h` defines exactly this packed order as `ESP_H264_RAW_FMT_O_UYY_E_VYY`. It is **not** NV12 or I420. `hw/src/esp_h264_enc_hw_param.c` places the input address directly in the YUV DMA descriptor; `hw/src/esp_h264_enc_single_hw.c` waits for the frame-done interrupt and performs cache maintenance.
-- CSI writes 3,110,400 bytes for 1920×1080. Each capture buffer has eight extra rows initialized once to neutral gray so the hardware encoder can safely read complete 16×16 macroblocks. The encoder's SPS crops the coded height (1088) back to the visible height (1080). The capture remains zero-copy.
+All example source files live in `main/` as a single ESP-IDF component.
 
-To check on a board, run `idf.py flash monitor`. Look for H.264 frames with nonzero, variable byte counts and capture intervals near 33.3 ms. For an end-to-end image check, save the `size` valid bytes of consecutive output frames starting at an IDR, then decode the resulting H.264 stream and verify geometry and colors against a known scene. DMA completion alone does not verify image integrity.
+`Camera ready queue → Encoder task → H.264 output queue → app_main() → RTSP queue`
+
+[`main.c`](main/main.c) contains two functions that run in separate FreeRTOS tasks:
+
+- **Application entry point — `app_main()`**
+  - Creates the encoder task and waits for its ready notification.
+  - Starts RTSP with the width, height, and frame rate reported by the encoder task.
+  - Reads encoded frames from the output queue, offers them to RTSP, and logs frame stats once per second.
+
+- **Encoder task — `encoder_task()`**
+  - Configures the OV5647, initializes capture and encoding, and starts the camera. Then it notifies `app_main()` that the pipeline is ready.
+  - Calls `h264_encoder_process_next()` in a loop to take raw camera frames and put encoded frames on the output queue. It does not send frames over the network.
+
+The tasks use these modules:
+
+- **Camera capture — [`mipi_camera.c`](main/mipi_camera.c) / [`mipi_camera.h`](main/mipi_camera.h)**
+  - `mipi_camera_init()` sets up CSI, the ISP, and a pool of DMA buffers. The capture callback queues a frame descriptor, not a copy of the pixels.
+  - The encoder task calls `mipi_camera_get_frame()` to borrow a `mipi_frame_t` and `mipi_camera_release_frame()` to return its buffer after encoding.
+
+- **H.264 encoding — [`h264_encoder.c`](main/h264_encoder.c) / [`h264_encoder.h`](main/h264_encoder.h)**
+  - `h264_encoder_init()` configures the hardware encoder and its output buffers. `h264_encoder_process_next()` takes one raw camera frame, encodes it without copying the input, and queues the resulting `h264_frame_t`.
+  - `app_main()` calls `h264_encoder_get_frame()` to take the output. Whoever owns the frame calls `h264_encoder_release_frame()` exactly once to recycle the buffer.
+
+- **Ethernet and RTSP — [`rtsp_connection.c`](main/rtsp_connection.c) / [`rtsp_connection.h`](main/rtsp_connection.h)**
+  - `rtsp_connection_start()` starts the Ethernet and RTSP task. `rtsp_connection_offer()` hands off an encoded frame without blocking. It returns `false` if no client is playing or the single-frame queue is full; in that case, `app_main()` releases the frame.
+  - If the handoff succeeds, RTSP owns the frame. Its callback copies the encoded bytes into the streaming library's buffer when sending, then releases the encoder buffer.
