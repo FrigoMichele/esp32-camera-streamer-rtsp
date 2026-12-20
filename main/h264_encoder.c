@@ -68,7 +68,7 @@ esp_err_t h264_encoder_init(uint32_t width, uint32_t height, uint8_t fps)
         .res = {.width = width, .height = height},
         .fps = fps,
         .gop = fps,
-        .rc = {.bitrate = 4000000, .qp_min = 20, .qp_max = 40},
+        .rc = {.bitrate = 6000000, .qp_min = 20, .qp_max = 40},
     };
     esp_h264_err_t rc = esp_h264_enc_hw_new(&cfg, &s_encoder);
     ESP_RETURN_ON_FALSE(rc == ESP_H264_ERR_OK, ESP_FAIL, TAG, "HW encoder creation failed: %d", rc);

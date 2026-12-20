@@ -1,4 +1,6 @@
 #include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
 #include "driver/i2c_master.h"
 #include "esp_cam_sensor.h"
 #include "esp_check.h"
@@ -6,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_sccb_i2c.h"
 #include "ov5647.h"
+#include "ov5647_types.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mipi_camera.h"
@@ -13,6 +16,67 @@
 #include "rtsp_connection.h"
 
 static const char *TAG = "camera";
+
+enum {
+    FHD_BASE_FPS = 30,
+    FHD_TARGET_FPS = 25,
+    FHD_BASE_VTS = 1199,
+    FHD_TARGET_VTS = (FHD_BASE_VTS * FHD_BASE_FPS + FHD_TARGET_FPS / 2) / FHD_TARGET_FPS,
+    OV5647_VTS_H = 0x380e,
+    OV5647_VTS_L = 0x380f,
+};
+
+// The driver retains the format and its register list after set_format().
+static esp_cam_sensor_format_t s_fhd_format;
+static const esp_cam_sensor_isp_info_t s_fhd_isp_info = {
+    .isp_v1_info = {
+        .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
+        .pclk = 81666700,
+        .hts = 2271,
+        .vts = FHD_TARGET_VTS,
+        .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
+    },
+};
+
+static esp_err_t set_ov5647_fhd_25fps(esp_cam_sensor_device_t *sensor,
+                                     const esp_cam_sensor_format_t *base)
+{
+    const size_t bytes = base->regs_size * sizeof(ov5647_reginfo_t);
+    ov5647_reginfo_t *regs = malloc(bytes);
+    ESP_RETURN_ON_FALSE(regs, ESP_ERR_NO_MEM, TAG, "Could not allocate OV5647 register list");
+    memcpy(regs, base->regs, bytes);
+
+    ov5647_reginfo_t *vts_h = NULL;
+    ov5647_reginfo_t *vts_l = NULL;
+    for (int i = 0; i < base->regs_size; ++i) {
+        if (regs[i].reg == OV5647_VTS_H) {
+            vts_h = &regs[i];
+        } else if (regs[i].reg == OV5647_VTS_L) {
+            vts_l = &regs[i];
+        }
+    }
+    if (!vts_h || !vts_l || ((vts_h->val << 8) | vts_l->val) != FHD_BASE_VTS) {
+        free(regs);
+        ESP_LOGE(TAG, "Unexpected vertical timing in OV5647 Full HD base mode");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    // Increase vertical blanking (1199 -> 1439 lines) without changing the
+    // active image, pixel clock, or MIPI bit rate. Apply before exposure setup.
+    vts_h->val = FHD_TARGET_VTS >> 8;
+    vts_l->val = FHD_TARGET_VTS & 0xff;
+
+    s_fhd_format = *base;
+    s_fhd_format.name = "MIPI_2lane_RAW10_1920x1080_25fps";
+    s_fhd_format.fps = FHD_TARGET_FPS;
+    s_fhd_format.regs = regs;
+    s_fhd_format.isp_info = &s_fhd_isp_info;
+    esp_err_t err = esp_cam_sensor_set_format(sensor, &s_fhd_format);
+    if (err != ESP_OK) {
+        free(regs);
+    }
+    return err;
+}
 
 // Power the CSI PHY and configure the OV5647 without starting its stream.
 static esp_err_t prepare_ov5647(esp_cam_sensor_device_t **sensor,
@@ -59,11 +123,11 @@ static esp_err_t prepare_ov5647(esp_cam_sensor_device_t **sensor,
     for (uint32_t i = 0; i < formats.count; ++i) {
         const esp_cam_sensor_format_t *format = &formats.format_array[i];
         if (format->format != ESP_CAM_SENSOR_PIXFORMAT_RAW10 ||
-            format->width != 1920 || format->height != 1080 || format->fps != 30) {
+            format->width != 1920 || format->height != 1080 || format->fps != FHD_BASE_FPS) {
             continue;
         }
-        ESP_RETURN_ON_ERROR(esp_cam_sensor_set_format(*sensor, format),
-                            TAG, "Could not set OV5647 Full HD format");
+        ESP_RETURN_ON_ERROR(set_ov5647_fhd_25fps(*sensor, format),
+                            TAG, "Could not set OV5647 Full HD at 25 fps");
         *cfg = (mipi_camera_config_t) {
             .width = format->width,
             .height = format->height,
@@ -74,8 +138,8 @@ static esp_err_t prepare_ov5647(esp_cam_sensor_device_t **sensor,
             .has_line_start_packet = format->mipi_info.line_sync_en,
             .has_line_end_packet = format->mipi_info.line_sync_en,
         };
-        *fps = format->fps;
-        ESP_LOGI(TAG, "OV5647 detected: %s", format->name);
+        *fps = s_fhd_format.fps;
+        ESP_LOGI(TAG, "OV5647 configured: %s", s_fhd_format.name);
         return ESP_OK;
     }
     ESP_LOGE(TAG, "OV5647 RAW10 1920x1080 at 30 fps mode not found");
@@ -123,6 +187,7 @@ void app_main(void)
     BaseType_t created = xTaskCreate(encoder_task, "h264_encoder", 8192, &startup,
                                      tskIDLE_PRIORITY + 1, NULL);
     ESP_ERROR_CHECK(created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
     // Wait for output pool and camera startup.
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     esp_err_t err = rtsp_connection_start(startup.width, startup.height, startup.fps);
@@ -131,20 +196,44 @@ void app_main(void)
     }
 
     int64_t previous_timestamp_us = -1;
-    while (true) {
+    int64_t window_start_us = 0;
+    int64_t encode_sum_us = 0;
+    int64_t encode_max_us = 0;
+    unsigned frames = 0;
+    unsigned gaps = 0;
+    const int64_t gap_threshold_us = 1500000 / startup.fps;
+    while (true)
+    {
+        // Fetch frame
         h264_frame_t frame;
         ESP_ERROR_CHECK(h264_encoder_get_frame(&frame, portMAX_DELAY));
-        if (previous_timestamp_us >= 0) {
-            ESP_LOGI(TAG, "H.264 frame %" PRIu32 ": %zu bytes, encode %" PRId64
-                     " us, %" PRId64 " us since previous frame", frame.sequence, frame.size,
-                     frame.encode_us, frame.timestamp_us - previous_timestamp_us);
-        } else {
-            ESP_LOGI(TAG, "H.264 frame %" PRIu32 ": %zu bytes, encode %" PRId64 " us (first frame)",
-                     frame.sequence, frame.size, frame.encode_us);
-        }
-        previous_timestamp_us = frame.timestamp_us;
+
         if (!rtsp_connection_offer(&frame)) {
             ESP_ERROR_CHECK(h264_encoder_release_frame(&frame));
         }
+
+        // [LOG] Report frame stats once per second to reduce serial logging overhead.
+        if (previous_timestamp_us < 0) {
+            window_start_us = frame.timestamp_us;
+        } else {
+            ++frames;
+            encode_sum_us += frame.encode_us;
+            if (frame.encode_us > encode_max_us) {
+                encode_max_us = frame.encode_us;
+            }
+            if (frame.timestamp_us - previous_timestamp_us > gap_threshold_us) {
+                ++gaps;
+            }
+            int64_t elapsed_us = frame.timestamp_us - window_start_us;
+            if (elapsed_us >= 1000000) {
+                ESP_LOGI(TAG, "H.264 %.1f fps, encode avg/max %" PRId64 "/%" PRId64
+                         " us, capture gaps %u", frames * 1000000.0 / elapsed_us,
+                         encode_sum_us / frames, encode_max_us, gaps);
+                window_start_us = frame.timestamp_us;
+                frames = gaps = 0;
+                encode_sum_us = encode_max_us = 0;
+            }
+        }
+        previous_timestamp_us = frame.timestamp_us;
     }
 }
